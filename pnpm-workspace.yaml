@@ -16,6 +16,11 @@ ignoredBuiltDependencies:
   - esbuild
   - vue-demi
 
+minimumReleaseAgeExclude:
+  - h3@2.1.1
+  - nitro@3.0.261211-rc
+  - srvx@1.0.10
+
 onlyBuiltDependencies:
   - better-sqlite3
   - simple-git-hooks
