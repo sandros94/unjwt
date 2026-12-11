@@ -61,7 +61,7 @@ describe("examples/sessions/refresh-on-roll", () => {
     await saveUser("user_5e6f", { grants: ["read", "write"], blocked: false });
 
     vi.setSystemTime(Date.now() + 2 * DAY);
-    const session = await appSession.use({ token });
+    const session = await appSession.useToken(token);
     expect(session.data.grants).toEqual(["read"]);
     expect(session.token).toBe(token);
   });

@@ -34,13 +34,11 @@ import {
   type SessionDefinition,
   type SessionErrorTrigger,
   type SessionDriver,
-  type SessionHandedToken,
   type SessionHooksJWE,
   type SessionHooksJWS,
   type SessionManager,
   type SessionJWE,
   type SessionJWS,
-  type SessionRequestEvent,
   type SessionRoll,
   type SessionSource,
   type SessionTransport,
@@ -56,6 +54,7 @@ import {
   defineSessionDriver,
   frozenCopy,
   parseCookie,
+  replaceSetCookie,
   resolveSessionTransport,
   serializeCookie,
   sessionTransportOptions,
@@ -379,18 +378,16 @@ describe("unjwt/session over a Web request", () => {
   );
 
   it.each(FAMILIES)(
-    "$family: a request that also carries a token key is a request, and an empty object is refused",
+    "$family: refuses an event with neither a request nor its headers",
     async ({ define }) => {
       const session = define();
       const token = await session.issue({ user: "ada" });
-      const request = get({ cookie: `web=${token}` });
 
-      const asRequest = await session.use({ req: request, token: "ignored" });
-      expect(asRequest.data).toEqual({ user: "ada" });
-
-      const error = await caught(session.use({} as never));
-      expect(isJWTError(error, "ERR_SESSION_INVALID")).toBe(true);
-      expect((error as Error).message).toContain("neither");
+      for (const event of [{}, { token }, { context: {}, res: { headers: new Headers() } }]) {
+        const error = await caught(session.use(event as never));
+        expect(isJWTError(error, "ERR_SESSION_INVALID")).toBe(true);
+        expect((error as Error).message).toContain("neither");
+      }
     },
   );
 
@@ -481,6 +478,342 @@ describe("unjwt/session with res.errHeaders", () => {
       expect(linesOf(logout.headers, "web")).toEqual([expect.stringContaining("Max-Age=0")]);
     },
   );
+});
+
+describe("unjwt/session cache headers", () => {
+  const define = (config?: Record<string, unknown>) =>
+    defineJWSSession({ name: "web", key: jwsKey, ...config });
+
+  /** A response that already carries `headers`, as the app staged them. */
+  const response = (headers: Record<string, string> = {}) => ({ headers: new Headers(headers) });
+
+  describe("Vary", () => {
+    it.each(FAMILIES)(
+      "$family: lists the cookie on a request without one, and adds no Cache-Control on a read",
+      async ({ define: defineFamily }) => {
+        const res = response();
+
+        await defineFamily().use({ req: get(), res });
+
+        expect(res.headers.get("vary")).toBe("cookie");
+        expect(res.headers.get("cache-control")).toBeNull();
+      },
+    );
+
+    it("lists the cookie and the session header, whichever the request sends", async () => {
+      const session = define({ sessionHeader: true });
+      const token = await session.issue({ user: "ada" });
+      const withHeader = response();
+      const withCookie = response();
+
+      await session.use({ req: get({ "x-web-session": token }), res: withHeader });
+      await session.use({ req: get({ cookie: `web=${token}` }), res: withCookie });
+
+      expect(withHeader.headers.get("vary")).toBe("cookie, x-web-session");
+      expect(withCookie.headers.get("vary")).toBe("cookie, x-web-session");
+    });
+
+    it("lists the session header alone without a cookie", async () => {
+      const res = response();
+
+      await define({ cookie: false, sessionHeader: "Authorization" }).use({ req: get(), res });
+
+      expect(res.headers.get("vary")).toBe("authorization");
+    });
+
+    it("is declared by token(event) as well", () => {
+      const res = response();
+
+      define().token({ req: get(), res });
+
+      expect(res.headers.get("vary")).toBe("cookie");
+    });
+
+    it.each([
+      {
+        label: "adds to the fields already listed",
+        vary: "accept-encoding",
+        expected: "accept-encoding, cookie",
+      },
+      {
+        label: "keeps a field listed in any case",
+        vary: "Accept-Encoding, Cookie",
+        expected: "Accept-Encoding, Cookie",
+      },
+      { label: "collapses a list holding * to a bare *", vary: "accept, *", expected: "*" },
+    ])("$label", async ({ vary, expected }) => {
+      const res = response({ vary });
+
+      await define().use({ req: get(), res });
+
+      expect(res.headers.get("vary")).toBe(expected);
+    });
+
+    it("merges into errHeaders from their own value", async () => {
+      const res = {
+        headers: new Headers({ vary: "accept" }),
+        errHeaders: new Headers({ vary: "origin" }),
+      };
+
+      await define().use({ req: get(), res });
+
+      expect(res.headers.get("vary")).toBe("accept, cookie");
+      expect(res.errHeaders.get("vary")).toBe("origin, cookie");
+    });
+
+    it("leaves a response already sent as it is", async () => {
+      const res = response();
+      const driver = defineSessionDriver({ ...webSessionDriver(), writable: () => false });
+
+      await defineJWSSession({ name: "web", key: jwsKey }, { driver }).use({ req: get(), res });
+
+      expect(res.headers.get("vary")).toBeNull();
+    });
+  });
+
+  describe("Cache-Control on a cookie write", () => {
+    it.each(FAMILIES)(
+      "$family: update(), clear() and a dropped cookie each make the response private",
+      async ({ family, define: defineFamily }) => {
+        const session = defineFamily({ maxAge: 1 });
+        const issued = response();
+        const cleared = response();
+        const expired = response();
+
+        const manager = await session.use({ req: get(), res: issued });
+        await manager.update({ user: "ada" });
+        await (
+          await session.use({ req: get({ cookie: replay(issued.headers) }), res: cleared })
+        ).clear();
+        const token = await foreignToken(family, {
+          jti: "expired",
+          iat: nowSeconds() - 10,
+          exp: nowSeconds() - 5,
+        });
+        await session.use({ req: get({ cookie: `web=${token}` }), res: expired });
+
+        expect(issued.headers.get("cache-control")).toBe("private, no-cache");
+        expect(cleared.headers.get("cache-control")).toBe("private, no-cache");
+        expect(expired.headers.get("cache-control")).toBe("private, no-cache");
+      },
+    );
+
+    it("marks a rolled session private", async () => {
+      const session = define({ maxAge: 3600, rolling: true });
+      const token = await session.issue({ user: "ada" });
+      const res = response();
+
+      await session.use({ req: get({ cookie: `web=${token}` }), res });
+
+      expect(linesOf(res.headers, "web")).toHaveLength(1);
+      expect(res.headers.get("cache-control")).toBe("private, no-cache");
+    });
+
+    it.each([
+      {
+        label: "drops what lets a shared cache store it",
+        current: "public, max-age=60, s-maxage=600",
+        expected: "max-age=60, private",
+      },
+      {
+        label: "keeps a no-store",
+        current: "no-store, max-age=0",
+        expected: "no-store, max-age=0",
+      },
+      {
+        label: "keeps a private in any case",
+        current: "Private, max-age=5",
+        expected: "Private, max-age=5",
+      },
+      {
+        label: "adds private next to a qualified one",
+        current: 'private="x-user", max-age=5',
+        expected: 'private="x-user", max-age=5, private',
+      },
+      {
+        label: "splits outside quoted arguments",
+        current: 'no-cache="set-cookie, x-user", max-age=5',
+        expected: 'no-cache="set-cookie, x-user", max-age=5, private',
+      },
+      {
+        label: "takes a value without a directive as none",
+        current: " , ",
+        expected: "private, no-cache",
+      },
+      {
+        label: "takes a value with an unterminated quoted string as none",
+        current: 'x-tag="a, public, max-age=60',
+        expected: "private, no-cache",
+      },
+    ])("$label", async ({ current, expected }) => {
+      const res = response({ "cache-control": current });
+
+      await (await define().use({ req: get(), res })).update({ user: "ada" });
+
+      expect(res.headers.get("cache-control")).toBe(expected);
+    });
+
+    it("adds private to CDN-Cache-Control when the response has one", async () => {
+      const res = response({
+        "cache-control": "max-age=60",
+        "cdn-cache-control": "public, max-age=600",
+      });
+      const bare = response();
+
+      await (await define().use({ req: get(), res })).update({ user: "ada" });
+      await (await define().use({ req: get(), res: bare })).update({ user: "ada" });
+
+      expect(res.headers.get("cdn-cache-control")).toBe("max-age=600, private");
+      expect(bare.headers.has("cdn-cache-control")).toBe(false);
+    });
+
+    it("takes a CDN-Cache-Control member set to ?0 as absent", async () => {
+      const res = response({ "cdn-cache-control": "max-age=600, no-store=?0" });
+
+      await (await define().use({ req: get(), res })).update({ user: "ada" });
+
+      expect(res.headers.get("cdn-cache-control")).toBe("max-age=600, no-store=?0, private");
+    });
+
+    it("marks a mirrored header session, which writes its cookie, private", async () => {
+      const session = define({ sessionHeader: true });
+      const token = await session.issue({ user: "ada" });
+      const res = response();
+
+      const manager = await session.use({
+        req: get({ "cookie": `web=${token}`, "x-web-session": token }),
+        res,
+      });
+      await manager.update({ user: "grace" });
+
+      expect(manager.source).toBe("cookie");
+      expect(res.headers.get("cache-control")).toBe("private, no-cache");
+    });
+
+    it("leaves Cache-Control unset after an update that fails before the write", async () => {
+      const refused = new Error("refused");
+      const session = define({ hooks: { onUpdate: () => Promise.reject(refused) } });
+      const res = response();
+
+      const manager = await session.use({ req: get(), res });
+
+      await expect(manager.update({ user: "ada" })).rejects.toBe(refused);
+      expect(res.headers.has("cache-control")).toBe(false);
+      expect(linesOf(res.headers, "web")).toEqual([]);
+    });
+
+    it("marks the response before it writes the cookie", async () => {
+      const jar = new Headers();
+      const failure = new Error("header refused");
+      const driver = defineSessionDriver({
+        ...webSessionDriver(),
+        rewriteHeader: (_event, name) => {
+          if (name === "cache-control") throw failure;
+        },
+      });
+      const session = defineJWSSession({ name: "web", key: jwsKey }, { driver });
+
+      const manager = await session.use({ req: get(), res: { headers: jar } });
+
+      await expect(manager.update({ user: "ada" })).rejects.toBe(failure);
+      expect(linesOf(jar, "web")).toEqual([]);
+    });
+
+    it("lands in errHeaders from their own value", async () => {
+      const res = {
+        headers: new Headers(),
+        errHeaders: new Headers({ "cache-control": "max-age=60" }),
+      };
+
+      await (await define().use({ req: get(), res })).update({ user: "ada" });
+
+      expect(res.headers.get("cache-control")).toBe("private, no-cache");
+      expect(res.errHeaders.get("cache-control")).toBe("max-age=60, private");
+    });
+  });
+
+  describe("Cache-Control on a token the caller sends", () => {
+    it("makes a header session's update() no-store, and its clear() writes none", async () => {
+      const session = define({ sessionHeader: true });
+      const token = await session.issue({ user: "ada" });
+      const updated = response({ "cache-control": "public, max-age=60" });
+      const cleared = response();
+
+      await (
+        await session.use({ req: get({ "x-web-session": token }), res: updated })
+      ).update({ user: "grace" });
+      await (await session.use({ req: get({ "x-web-session": token }), res: cleared })).clear();
+
+      expect(updated.headers.get("cache-control")).toBe("max-age=60, no-store");
+      expect(cleared.headers.has("cache-control")).toBe(false);
+    });
+
+    it("marks nothing for a token in hand, even with a request event for its hooks", async () => {
+      const session = define();
+      const token = await session.issue({ user: "ada" });
+      const headers = new Headers();
+
+      const manager = await session.useToken(token, { event: { req: get(), res: { headers } } });
+      await manager.update({ user: "grace" });
+
+      expect([...headers]).toEqual([]);
+    });
+
+    it("lands no-store in errHeaders and CDN-Cache-Control", async () => {
+      const session = define({ sessionHeader: true });
+      const token = await session.issue({ user: "ada" });
+      const res = {
+        headers: new Headers({ "cdn-cache-control": "max-age=600" }),
+        errHeaders: new Headers({ "cache-control": "private" }),
+      };
+
+      await (
+        await session.use({ req: get({ "x-web-session": token }), res })
+      ).update({
+        user: "grace",
+      });
+
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("cdn-cache-control")).toBe("max-age=600, no-store");
+      expect(res.errHeaders.get("cache-control")).toBe("private, no-store");
+    });
+
+    it("marks nothing once the response was sent", async () => {
+      const session = defineJWSSession(
+        { name: "web", key: jwsKey, sessionHeader: true },
+        { driver: defineSessionDriver({ ...webSessionDriver(), writable: () => false }) },
+      );
+      const token = await session.issue({ user: "ada" });
+      const res = response();
+
+      await (
+        await session.use({ req: get({ "x-web-session": token }), res })
+      ).update({
+        user: "grace",
+      });
+
+      expect([...res.headers]).toEqual([]);
+    });
+  });
+
+  it("reaches an h3 v2 response, on a read and on a thrown error", async () => {
+    const session = define();
+    const app = new H3()
+      .get("/me", async (event) => (await session.use(event)).data)
+      .post("/login", async (event) => {
+        await (await session.use(event)).update({ user: "ada" });
+        throw new HTTPError({ status: 418 });
+      });
+
+    const read = await app.request("/me");
+    const login = await app.request("/login", { method: "POST" });
+
+    expect(read.headers.get("vary")).toBe("cookie");
+    expect(read.headers.get("cache-control")).toBeNull();
+    expect(login.status).toBe(418);
+    expect(login.headers.get("vary")).toBe("cookie");
+    expect(login.headers.get("cache-control")).toBe("private, no-cache");
+  });
 });
 
 describe("unjwt/session token sources", () => {
@@ -710,7 +1043,6 @@ describe("unjwt/session decides the token source once per request", () => {
       config: {},
       source: "cookie",
     },
-    { label: "a token in hand", event: { token: "abc" }, config: {}, source: "token" },
   ] as const;
 
   it.each(SOURCES)("$label: $source", ({ event, config, source }) => {
@@ -824,39 +1156,46 @@ describe("unjwt/session reports the token source", () => {
     {
       source: "cookie",
       label: "a cookie",
-      event: (token: string) => ({
-        req: get({ cookie: `web=${token}` }),
-        res: { headers: new Headers() },
-      }),
+      read: (session: Definition, token: string) =>
+        session.use({
+          req: get({ cookie: `web=${token}` }),
+          res: { headers: new Headers() },
+        }),
     },
     {
       source: "cookie",
       label: "a header holding the cookie's token",
-      event: (token: string) => ({
-        req: get({ "cookie": `web=${token}`, "x-web-session": token }),
-        res: { headers: new Headers() },
-      }),
+      read: (session: Definition, token: string) =>
+        session.use({
+          req: get({ "cookie": `web=${token}`, "x-web-session": token }),
+          res: { headers: new Headers() },
+        }),
     },
     {
       source: "header",
       label: "a header",
-      event: (token: string) => ({
-        req: get({ "x-web-session": token }),
-        res: { headers: new Headers() },
-      }),
+      read: (session: Definition, token: string) =>
+        session.use({
+          req: get({ "x-web-session": token }),
+          res: { headers: new Headers() },
+        }),
     },
-    { source: "token", label: "a token in hand", event: (token: string) => ({ token }) },
+    {
+      source: "token",
+      label: "a token in hand",
+      read: (session: Definition, token: string) => session.useToken(token),
+    },
   ] as const;
   const cases = FAMILIES.flatMap((family) => SOURCES.map((entry) => ({ ...family, ...entry })));
 
   it.each(cases)(
     "$family, $label: the manager, onRead, onUpdate and onClear see $source",
-    async ({ define, event, source }) => {
+    async ({ define, read, source }) => {
       const onRead = vi.fn();
       const onUpdate = vi.fn();
       const onClear = vi.fn();
       const session = define({ sessionHeader: true, hooks: { onRead, onUpdate, onClear } });
-      const manager = await session.use(event(await session.issue({ user: "ada" })));
+      const manager = await read(session, await session.issue({ user: "ada" }));
 
       expect(manager.source).toBe(source);
       expect(onRead.mock.calls[0]?.[0].session.source).toBe(source);
@@ -880,7 +1219,7 @@ describe("unjwt/session reports the token source", () => {
 
   it.each(cases)(
     "$family, $label: onExpire and onError see $source",
-    async ({ family, define, event, source }) => {
+    async ({ family, define, read, source }) => {
       const onExpire = vi.fn();
       const onError = vi.fn();
       const session = define({ sessionHeader: true, hooks: { onExpire, onError } });
@@ -890,10 +1229,10 @@ describe("unjwt/session reports the token source", () => {
         exp: nowSeconds() - 60,
       });
 
-      await session.use(event(expired));
+      await read(session, expired);
       expect(onExpire.mock.calls[0]?.[0].session).toMatchObject({ id: "gone", source });
 
-      await session.use(event("garbage"));
+      await read(session, "garbage");
       expect(onError.mock.calls[0]?.[0].session.source).toBe(source);
     },
   );
@@ -1060,14 +1399,13 @@ describe("unjwt/session with a token in hand", () => {
     const onRead = vi.fn();
     const session = define({ ...config, hooks: { onRead } });
     const token = await session.issue({ user: "ada" });
-    const event: WebSessionEvent = { token };
 
-    expect(session.token(event)).toBe(token);
-    const manager = await session.use(event);
+    const manager = await session.useToken(token);
+    expect(manager.source).toBe("token");
     expect(manager.data).toEqual({ user: "ada" });
     expect(manager.token).toBe(token);
     expect(onRead).toHaveBeenCalledOnce();
-    expect(onRead.mock.calls[0]?.[0]).toMatchObject({ event });
+    expect(onRead.mock.calls[0]?.[0].event).toBeUndefined();
 
     await manager.update({ user: "grace" });
     expect(manager.token).not.toBe(token);
@@ -1078,8 +1416,63 @@ describe("unjwt/session with a token in hand", () => {
     expect(manager.token).toBeUndefined();
   });
 
+  it.each(cases)(
+    "$family, $label: hands the event to the hooks and reads nothing from it",
+    async ({ define, config }) => {
+      const onRead = vi.fn();
+      const onUpdate = vi.fn();
+      const session = define({ ...config, hooks: { onRead, onUpdate } });
+      const [token, other] = await Promise.all([
+        session.issue({ user: "ada" }),
+        session.issue({ user: "grace" }),
+      ]);
+      const headers = new Headers();
+      const event = {
+        req: get({ "cookie": `web=${other}`, "x-web-session": other }),
+        res: { headers },
+      };
+
+      const manager = await session.useToken(token, { event });
+      await manager.update({ user: "lin" });
+
+      expect(manager.data).toEqual({ user: "lin" });
+      expect(onRead.mock.calls[0]?.[0].event).toBe(event);
+      expect(onUpdate.mock.calls[0]?.[0].event).toBe(event);
+      expect([...headers]).toEqual([]);
+    },
+  );
+
+  it.each(FAMILIES)(
+    "$family: leaves the session of the event's request as it was",
+    async ({ define }) => {
+      const session = define();
+      const [token, other] = await Promise.all([
+        session.issue({ user: "ada" }),
+        session.issue({ user: "grace" }),
+      ]);
+      const event = { req: get({ cookie: `web=${other}` }), res: { headers: new Headers() } };
+
+      await (await session.useToken(token, { event })).update({ user: "lin" });
+
+      expect((await session.use(event)).data).toEqual({ user: "grace" });
+    },
+  );
+
+  it.each(FAMILIES)("$family: each call has a state of its own", async ({ define }) => {
+    const onRead = vi.fn();
+    const session = define({ hooks: { onRead } });
+    const token = await session.issue({ user: "ada" });
+
+    const first = await session.useToken(token);
+    await first.update({ user: "grace" });
+    const second = await session.useToken(token);
+
+    expect(second.data).toEqual({ user: "ada" });
+    expect(onRead).toHaveBeenCalledTimes(2);
+  });
+
   it.each(cases)("$family, $label: no token is an empty session", async ({ define, config }) => {
-    const manager = await define(config).use({ token: undefined });
+    const manager = await define(config).useToken(undefined);
     expect(manager.id).toBeUndefined();
     expect(manager.token).toBeUndefined();
     await manager.update({ user: "ada" });
@@ -1087,13 +1480,13 @@ describe("unjwt/session with a token in hand", () => {
   });
 
   it.each(cases)(
-    "$family, $label: never rolls a handed token",
+    "$family, $label: never rolls a token in hand",
     async ({ family, define, config }) => {
       const onUpdate = vi.fn();
       const session = define({ ...config, maxAge: 3600, rolling: true, hooks: { onUpdate } });
       const iat = nowSeconds() - 30 * 60;
       const old = await foreignToken(family, { jti: "old", iat, exp: iat + 3600, user: "ada" });
-      const manager = await session.use({ token: old });
+      const manager = await session.useToken(old);
 
       expect(onUpdate).not.toHaveBeenCalled();
       expect(manager.id).toBe("old");
@@ -1114,14 +1507,14 @@ describe("unjwt/session with a token in hand", () => {
         iat: nowSeconds() - 120,
         exp: nowSeconds() - 60,
       });
-      const afterExpiry = await session.use({ token: expired });
+      const afterExpiry = await session.useToken(expired);
       expect(afterExpiry.id).toBeUndefined();
       expect(onExpire).toHaveBeenCalledOnce();
       expect(onExpire.mock.calls[0]?.[0]).toMatchObject({
         session: { id: "gone", token: expired },
       });
 
-      const afterGarbage = await session.use({ token: "garbage" });
+      const afterGarbage = await session.useToken("garbage");
       expect(afterGarbage.id).toBeUndefined();
       expect(onError).toHaveBeenCalledOnce();
       expect(isJWTError(onError.mock.calls[0]?.[0]?.error, "ERR_SESSION_TOKEN_INVALID")).toBe(true);
@@ -1139,14 +1532,17 @@ describe("defineSessionDriver", () => {
   const plainDriver = defineSessionDriver<PlainEvent>({
     prefix: "[plain]",
     state: (event) => event.locals,
-    header: (event, name) => event.headers[name],
+    header: (event, name) =>
+      name === "cookie"
+        ? [...event.cookies].map(([cookie, value]) => `${cookie}=${value}`).join("; ")
+        : event.headers[name],
     cookies: (event): CookieJar => ({
-      read: (name) => event.cookies.get(name),
       write: (name, value, attrs) => {
         if (attrs.maxAge === 0) event.cookies.delete(name);
         else event.cookies.set(name, value);
       },
     }),
+    rewriteHeader: () => {},
   });
 
   const plain = (cookies = new Map<string, string>()): PlainEvent => ({
@@ -1185,19 +1581,20 @@ describe("defineSessionDriver", () => {
         key: jwsKey,
         hooks: {
           onRead: ({ event }) => {
-            expectTypeOf(event).toEqualTypeOf<PlainEvent>();
+            expectTypeOf(event).toEqualTypeOf<PlainEvent | undefined>();
           },
         },
       },
       { driver: plainDriver },
     );
     expectTypeOf(custom.use).parameter(0).toEqualTypeOf<PlainEvent>();
+    expectTypeOf(custom.useToken).parameter(1).toEqualTypeOf<{ event?: PlainEvent } | undefined>();
 
     const web = defineJWESession({
       key: jweKey,
       hooks: {
         onRead: ({ event }) => {
-          expectTypeOf(event).toEqualTypeOf<WebSessionEvent>();
+          expectTypeOf(event).toEqualTypeOf<WebSessionEvent | undefined>();
         },
       },
     });
@@ -1208,7 +1605,7 @@ describe("defineSessionDriver", () => {
 describe("unjwt/session types", () => {
   it("carries the data and maxAge generics to the manager", () => {
     const session = defineJWESession<{ userId: string }, "7D">({ key: jweKey, maxAge: "7D" });
-    expectTypeOf(session.use({ token: undefined })).toEqualTypeOf<
+    expectTypeOf(session.useToken(undefined)).toEqualTypeOf<
       Promise<SessionManager<{ userId: string }, "7D">>
     >();
   });
@@ -1224,7 +1621,7 @@ describe("unjwt/session types", () => {
       maxAge: "1h",
       hooks: {
         onUpdate: ({ event }) => {
-          expectTypeOf(event).toEqualTypeOf<FrameworkEvent>();
+          expectTypeOf(event).toEqualTypeOf<FrameworkEvent | undefined>();
         },
       },
     });
@@ -1345,19 +1742,18 @@ describe("unjwt/session types", () => {
     });
   });
 
-  it("takes a request event by its Request or its Headers, or a token, never an empty object", () => {
-    expectTypeOf<{ req: Request }>().toExtend<SessionRequestEvent>();
-    expectTypeOf<{ headers: Headers }>().toExtend<SessionRequestEvent>();
-    expectTypeOf<{ req: Request; headers: Headers }>().toExtend<SessionRequestEvent>();
-    expectTypeOf<Request>().toExtend<SessionRequestEvent>();
-    expectTypeOf<{ res: { headers: Headers } }>().not.toExtend<SessionRequestEvent>();
+  it("takes a request event by its Request or its Headers, never a token or an empty object", () => {
+    expectTypeOf<{ req: Request }>().toExtend<WebSessionEvent>();
+    expectTypeOf<{ headers: Headers }>().toExtend<WebSessionEvent>();
+    expectTypeOf<{ req: Request; headers: Headers }>().toExtend<WebSessionEvent>();
+    expectTypeOf<Request>().toExtend<WebSessionEvent>();
+    expectTypeOf<{ res: { headers: Headers } }>().not.toExtend<WebSessionEvent>();
     expectTypeOf<{
       req: Request;
       res: { headers: Headers; errHeaders: Headers };
-    }>().toExtend<SessionRequestEvent>();
-    expectTypeOf<H3Event>().toExtend<SessionRequestEvent>();
-    expectTypeOf<{ token: string }>().toExtend<SessionHandedToken>();
-    expectTypeOf<{ token: undefined }>().toExtend<SessionHandedToken>();
+    }>().toExtend<WebSessionEvent>();
+    expectTypeOf<H3Event>().toExtend<WebSessionEvent>();
+    expectTypeOf<{ token: string }>().not.toExtend<WebSessionEvent>();
     expectTypeOf<{}>().not.toExtend<WebSessionEvent>();
   });
 
@@ -1970,7 +2366,6 @@ describe("the definition's token and the manager's token", () => {
         res: { headers: new Headers() },
       }),
     },
-    { source: "token", config: {}, event: (token?: string) => ({ token }) },
   ] as const;
   const cases = FAMILIES.flatMap((family) => SOURCES.map((source) => ({ ...family, ...source })));
   const failing = () => {
@@ -2055,7 +2450,6 @@ describe("the manager remembers how the read ended", () => {
         res: { headers: new Headers() },
       }),
     },
-    { source: "token", config: {}, event: (token?: string) => ({ token }) },
   ] as const;
   const cases = FAMILIES.flatMap((family) => SOURCES.map((source) => ({ ...family, ...source })));
 
@@ -3220,10 +3614,8 @@ describe("webSessionDriver", () => {
     const refusals = [
       () => driver.state({} as never),
       () => driver.header({} as never, "cookie"),
-      () => driver.cookies({} as never),
       () => driver.state(nodeLike),
       () => driver.header(nodeLike, "cookie"),
-      () => driver.cookies(nodeLike),
     ];
     for (const run of refusals) {
       const { code, message } = refusedWith(run);
@@ -3252,7 +3644,9 @@ describe("webSessionDriver", () => {
 
     const session = defineJWSSession({ name: "web", key: jwsKey }, { driver });
     const refused = await caught(session.use({} as never));
-    expect((refused as Error).message).toBe("[app] use() got neither a request event nor a token.");
+    expect((refused as Error).message).toBe(
+      '[app] use() got a request event with neither "req" nor "headers".',
+    );
 
     const readonly = await session.use({ req: get() });
     const error = await caught(readonly.update({ user: "ada" }));
@@ -3318,30 +3712,61 @@ describe("serializeCookie", () => {
   });
 });
 
-describe("webCookieJar", () => {
-  it("reads the request's Cookie header, and has no write without a response", () => {
-    const jar = webCookieJar(new Headers({ cookie: "a=1; b=x%20y" }));
-    expect(jar.read("a")).toBe("1");
-    expect(jar.read("b")).toBe("x y");
-    expect(jar.read("c")).toBeUndefined();
-    expect("write" in jar).toBe(false);
-    expect("written" in jar).toBe(false);
+describe("replaceSetCookie", () => {
+  it("replaces the line of the same cookie and keeps every other line", () => {
+    const lines = ["a=1; Path=/", "b=1; Path=/", "a=1; Path=/app"];
+
+    expect(replaceSetCookie(lines, "a", "2", { path: "/" })).toEqual([
+      "b=1; Path=/",
+      "a=1; Path=/app",
+      "a=2; Path=/",
+    ]);
+    expect(lines).toEqual(["a=1; Path=/", "b=1; Path=/", "a=1; Path=/app"]);
   });
 
-  it("replaces the Set-Cookie line of the same cookie, and reads back what it wrote", () => {
-    const headers = new Headers();
-    const jar = webCookieJar(new Headers({ cookie: "a=0" }), { headers });
+  it.each([
+    { label: "another domain", attrs: { domain: "example.com" } },
+    { label: "a partitioned cookie", attrs: { partitioned: true, secure: true } },
+  ])("keeps the line of the same name on $label", ({ attrs }) => {
+    expect(replaceSetCookie(["a=1; Path=/"], "a", "2", attrs)).toHaveLength(2);
+  });
+
+  it("reads attribute names in any case, the last of each winning", () => {
+    const lines = ["a=1; path=/; PATH=/app", "a=1; domain=x.com; Path=/"];
+
+    expect(replaceSetCookie(lines, "a", "2", { path: "/app" })).toEqual([
+      "a=1; domain=x.com; Path=/",
+      "a=2; Path=/app",
+    ]);
+  });
+
+  it("matches a domain without its leading dot and in any case", () => {
+    const lines = ["a=1; Domain=.Example.com; Path=/"];
+
+    expect(replaceSetCookie(lines, "a", "2", { domain: "example.com" })).toEqual([
+      "a=2; Domain=example.com; Path=/",
+    ]);
+  });
+});
+
+describe("webCookieJar", () => {
+  it("has no write without a response", () => {
+    expect(webCookieJar()).toEqual({});
+  });
+
+  it("replaces the Set-Cookie line of the same cookie", () => {
+    const headers = new Headers({ "set-cookie": "other=1; Path=/" });
+    const jar = webCookieJar({ headers });
+
     jar.write?.("a", "1", {});
-    expect(jar.written?.("a")).toBe("1");
     jar.write?.("a", "2", { path: "/" });
-    expect(headers.getSetCookie()).toEqual(["a=2; Path=/"]);
-    expect(jar.written?.("a")).toBe("2");
-    expect(jar.read("a")).toBe("0");
+
+    expect(headers.getSetCookie()).toEqual(["other=1; Path=/", "a=2; Path=/"]);
   });
 
   it("keeps a line per path", () => {
     const headers = new Headers();
-    const jar = webCookieJar(new Headers(), { headers });
+    const jar = webCookieJar({ headers });
     jar.write?.("a", "1", {});
     jar.write?.("a", "2", { path: "/app" });
     expect(headers.getSetCookie()).toEqual(["a=1; Path=/", "a=2; Path=/app"]);
@@ -3350,7 +3775,7 @@ describe("webCookieJar", () => {
   it("copies each write to errHeaders", () => {
     const headers = new Headers();
     const errHeaders = new Headers({ "set-cookie": "other=1; Path=/" });
-    const jar = webCookieJar(new Headers(), { headers, errHeaders });
+    const jar = webCookieJar({ headers, errHeaders });
     jar.write?.("a", "1", {});
     jar.write?.("a", "2", { httpOnly: true });
     expect(errHeaders.getSetCookie()).toEqual(["other=1; Path=/", "a=2; Path=/; HttpOnly"]);
@@ -3361,18 +3786,21 @@ describe("the session token transport", () => {
   const cookie = { attrs: { path: "/", httpOnly: true, maxAge: 3600 } };
   const sendsHeader = { name: "web", sessionHeader: true, cookie } as const;
 
-  it("reads a token in hand and writes nothing back", () => {
-    const transport = resolveSessionTransport(
-      defaultWebSessionDriver,
-      { token: "abc" },
-      { name: "web", cookie },
-    );
-    expect(transport.source).toBe("token");
-    expect(transport.read?.()).toBe("abc");
-    expect(transport.write).toBeUndefined();
-    expect(transport.drop).toBeUndefined();
-    expect(transport.readonly).toBe(false);
-    expect(transport.writable()).toBe(true);
+  it("reads the cookie this response set ahead of the request's, on every transport of the request", () => {
+    const event = { req: get({ cookie: "web=old" }), res: { headers: new Headers() } };
+    const transport = resolveSessionTransport(defaultWebSessionDriver, event, {
+      name: "web",
+      cookie,
+    });
+    expect(transport.read?.()).toBe("old");
+
+    transport.write?.("new");
+    const later = resolveSessionTransport(defaultWebSessionDriver, event, { name: "web", cookie });
+    expect(transport.read?.()).toBe("new");
+    expect(later.read?.()).toBe("new");
+
+    later.drop?.();
+    expect(transport.read?.()).toBeUndefined();
   });
 
   it.each(["abc", "Bearer abc", "bearer   abc"])(
@@ -3498,12 +3926,6 @@ describe("the session token transport", () => {
 
   it.each([
     {
-      label: "a token in hand",
-      event: { token: "abc" },
-      options: { name: "web", cookie },
-      writes: false,
-    },
-    {
       label: "a session header",
       event: { req: get({ "x-web-session": "abc" }), res: { headers: new Headers() } },
       options: sendsHeader,
@@ -3599,8 +4021,8 @@ describe("the session token transport", () => {
   it("narrows a transport with a token source to one that reads", () => {
     const transport = resolveSessionTransport(
       defaultWebSessionDriver,
-      { token: "abc" },
-      { name: "web", cookie: false },
+      { req: get({ "x-web-session": "abc" }) },
+      { name: "web", sessionHeader: true, cookie: false },
     );
     assertSessionTokenSource(transport, { prefix: "[mine]" });
     expectTypeOf(transport.read).toEqualTypeOf<() => string | undefined>();

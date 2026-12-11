@@ -1843,20 +1843,18 @@ describe("session contract", () => {
           "http://localhost/",
           requestInit({ headers: { [`x-${variant.name}-session`]: token } }),
         );
-        const events: WebSessionEvent[] = [{ token }, { req: request, res: { headers } }];
-        const sources: string[] = [];
+        const event: WebSessionEvent = { req: request, res: { headers } };
+        const sessions = [await definition.useToken(token), await definition.use(event)];
 
-        for (const event of events) {
-          const session = await definition.use(event);
+        for (const session of sessions) {
           const before = sessionView(session);
-          sources.push(session.source);
           expect(await caught(() => session.update({ user: "bob" }))).toBe(failure);
           expect(sessionView(session)).toEqual(before);
           expect(session.token).toBe(token);
-          expect(definition.token(event)).toBe(token);
         }
 
-        expect(sources).toEqual(["token", "header"]);
+        expect(sessions.map((session) => session.source)).toEqual(["token", "header"]);
+        expect(definition.token(event)).toBe(token);
         expect(headers.getSetCookie()).toEqual([]);
         expect(onError).not.toHaveBeenCalled();
       },
@@ -2160,7 +2158,7 @@ describe("session contract", () => {
     );
 
     it.each(familyCases())(
-      "$label: roll.due is false without rolling, on a header or handed token, and without a response",
+      "$label: roll.due is false without rolling, on a header or a token in hand, and without a response",
       async (variant) => {
         const onRead = vi.fn();
         const token = await mintToken(variant, expiringConfig(variant), { user: "alice" });
@@ -2173,7 +2171,7 @@ describe("session contract", () => {
         await variant.serve({ ...rolling, sessionHeader: true }, opened, {
           headers: { [header]: token },
         });
-        await definitionOf(variant, rolling).use({ token });
+        await definitionOf(variant, rolling).useToken(token);
         const request = new Request(
           "http://localhost/",
           requestInit({ cookies: { [variant.name]: token } }),
@@ -2205,7 +2203,7 @@ describe("session contract", () => {
             headers: { [header]: token },
           }),
         ];
-        const handed = await definitionOf(variant, rolling).use({ token });
+        const handed = await definitionOf(variant, rolling).useToken(token);
         const request = new Request("http://localhost/", requestInit({ cookies }));
         const unwritable = (await OPENERS[variant.family](
           { req: request },
@@ -2850,6 +2848,28 @@ describe("session contract", () => {
   // #region cookie writes from the session core
   describe("cookie writes from the session core", () => {
     it.each(["jws", "jwe"] as const)(
+      "%s: a second update in one request expires the chunks only the first one wrote, through a jar that only writes",
+      async (family) => {
+        const recorder = recordingDriver({});
+        const binding = coreBinding(family, recorder.driver, { cookie: { chunkMaxLength: 64 } });
+
+        await issueSession(binding, { user: "x".repeat(400) });
+        const first = new Set(recorder.writes.map(({ name }) => name));
+        recorder.writes.length = 0;
+        await issueSession(binding, { user: "a" });
+
+        const kept = recorder.writes
+          .filter(({ attrs }) => attrs.maxAge !== 0)
+          .map(({ name }) => name);
+        const expired = recorder.writes
+          .filter(({ attrs }) => attrs.maxAge === 0)
+          .map(({ name }) => name);
+        expect(kept.length).toBeLessThan(first.size);
+        expect(new Set([...kept, ...expired])).toEqual(first);
+      },
+    );
+
+    it.each(["jws", "jwe"] as const)(
       "%s: every write hands the jar cookie attributes, the token split at chunkMaxLength",
       async (family) => {
         const recorder = recordingDriver({ token: await foreignToken(family, EXPIRED_CLAIMS) });
@@ -2882,6 +2902,10 @@ describe("session contract", () => {
         }
         expect(cleared.map((write) => write.name)).toEqual(set.map((write) => write.name));
         expect(cleared.every((write) => write.value === "" && write.attrs.maxAge === 0)).toBe(true);
+        expect(Object.fromEntries(recorder.headers)).toEqual({
+          "vary": "cookie",
+          "cache-control": "private, no-cache",
+        });
       },
     );
 
@@ -2904,6 +2928,7 @@ describe("session contract", () => {
 
           expect(session.token).toBeUndefined();
           expect(recorder.writes).toEqual([]);
+          expect(recorder.headers.size).toBe(0);
           expect(onExpire).toHaveBeenCalledOnce();
           expect(onError).not.toHaveBeenCalled();
           expect(warn).not.toHaveBeenCalled();
@@ -3770,7 +3795,7 @@ describe("session contract", () => {
             return jwsKey;
           },
           onRead: (args) => {
-            expectTypeOf(args.event).toEqualTypeOf<WebSessionEvent>();
+            expectTypeOf(args.event).toEqualTypeOf<WebSessionEvent | undefined>();
           },
         },
       });
@@ -4395,34 +4420,39 @@ interface RecordedWrite {
 }
 
 /**
- * A session driver over a plain object, recording every cookie write the core asks of its jar.
- * `write: false` hands a jar that cannot take a cookie; `writable: false` a response already sent.
+ * A session driver over a plain object, recording every cookie write the core asks of its jar, and the response headers it rewrites.
+ * Its request sends `token` as the cookie of either family's session. `write: false` hands a jar that cannot take a cookie, `writable: false` a response already sent.
  */
 function recordingDriver(options: { token?: string; write?: boolean; writable?: boolean }): {
   driver: SessionDriver<object>;
   writes: RecordedWrite[];
+  headers: Map<string, string>;
 } {
   const writes: RecordedWrite[] = [];
-  const written = new Map<string, string>();
+  const headers = new Map<string, string>();
   const record: Record<string, unknown> = Object.create(null);
-  const jar: CookieJar = {
-    read: (name) => (name.includes(".") ? undefined : options.token),
-    written: (name) => written.get(name),
-  };
+  const jar: CookieJar = {};
   if (options.write !== false) {
     jar.write = (name, value, attrs) => {
-      written.set(name, value);
       writes.push({ name, value, attrs: { ...attrs } });
     };
   }
+  const cookie =
+    options.token === undefined
+      ? undefined
+      : `core-jws=${options.token}; core-jwe=${options.token}`;
   const driver: SessionDriver<object> = {
     prefix: "[test]",
     state: () => record,
-    header: () => undefined,
+    header: (_event, name) => (name === "cookie" ? cookie : undefined),
     cookies: () => jar,
+    rewriteHeader: (_event, name, rewrite) => {
+      const value = rewrite(headers.get(name));
+      if (value !== undefined) headers.set(name, value);
+    },
     writable: () => options.writable ?? true,
   };
-  return { driver, writes };
+  return { driver, writes, headers };
 }
 
 /** A copy of a session as a hook receives it. */

@@ -27,22 +27,24 @@ export async function login(req: Request) {
   const account = await findServiceAccount(clientId, clientSecret);
   if (!account) return Response.json({ error: "invalid_client" }, { status: 401 });
   const token = await apiSession.issue({ accountId: account.id, scope: account.scope });
-  return Response.json({ token });
+  return Response.json({ token }, { headers: { "cache-control": "no-store" } });
 }
 
 /** `GET /me`: the client sends `x-acme-session: Bearer <token>`. */
 export async function me(req: Request) {
-  const session = await apiSession.use({ req });
-  if (!session.id) return Response.json({ error: "unauthorized" }, { status: 401 });
-  return Response.json(session.data);
+  const headers = new Headers();
+  const session = await apiSession.use({ req, res: { headers } });
+  if (!session.id) return Response.json({ error: "unauthorized" }, { status: 401, headers });
+  return Response.json(session.data, { headers });
 }
 
 /** `POST /refresh`: a fresh hour on a new token, which the client keeps in place of the old one. */
 export async function refresh(req: Request) {
-  const session = await apiSession.use({ req });
-  if (!session.id) return Response.json({ error: "unauthorized" }, { status: 401 });
+  const headers = new Headers();
+  const session = await apiSession.use({ req, res: { headers } });
+  if (!session.id) return Response.json({ error: "unauthorized" }, { status: 401, headers });
   await session.update();
-  return Response.json({ token: session.token, expiresAt: session.expiresAt });
+  return Response.json({ token: session.token, expiresAt: session.expiresAt }, { headers });
 }
 
 /** `POST /logout`: the client deletes its copy; the token itself stays valid until it expires. */

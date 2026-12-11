@@ -177,20 +177,20 @@ const ENTRIES: ReadonlyArray<Entry> = [
   {
     imports: ["defineJWSSession"],
     module: "session/index.ts",
-    measured: { min: 61512, gzip: 19851 },
+    measured: { min: 61347, gzip: 19831 },
     absent: [MARKERS.cookieEs, MARKERS.h3Import],
   },
   {
     imports: ["defineJWESession"],
     module: "session/index.ts",
-    measured: { min: 81666, gzip: 25909 },
+    measured: { min: 81498, gzip: 25901 },
     absent: [MARKERS.cookieEs, MARKERS.h3Import],
   },
   // the Web driver and the cookie helpers carry no codec, key import or CSPRNG
   {
     imports: ["webSessionDriver"],
     module: "session/index.ts",
-    measured: { min: 7357, gzip: 2836 },
+    measured: { min: 4669, gzip: 1851 },
     absent: [
       MARKERS.cookieEs,
       MARKERS.h3Import,
@@ -203,6 +203,18 @@ const ENTRIES: ReadonlyArray<Entry> = [
     imports: ["parseCookie", "serializeCookie"],
     module: "session/index.ts",
     measured: { min: 3553, gzip: 1391 },
+    absent: [
+      MARKERS.cookieEs,
+      MARKERS.h3Import,
+      MARKERS.subtleImport,
+      MARKERS.randomBytes,
+      MARKERS.base64,
+    ],
+  },
+  {
+    imports: ["replaceSetCookie"],
+    module: "session/index.ts",
+    measured: { min: 3171, gzip: 1235 },
     absent: [
       MARKERS.cookieEs,
       MARKERS.h3Import,

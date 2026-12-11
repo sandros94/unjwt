@@ -50,6 +50,7 @@ describe("examples/sessions/api-client", () => {
     const response = await login(post("/login", { body: CREDENTIALS }));
     expect(response.status).toBe(200);
     expect(response.headers.getSetCookie()).toEqual([]);
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect((await apiSession.open(await tokenOf(response))).data).toEqual({
       accountId: "acct_7f3e",
       scope: "write",
@@ -64,6 +65,8 @@ describe("examples/sessions/api-client", () => {
     for (const header of [token, `Bearer ${token}`, `bearer ${token}`]) {
       const response = await me(getMe(header));
       expect(response.status).toBe(200);
+      expect(response.headers.get("vary")).toBe("x-acme-session");
+      expect(response.headers.has("cache-control")).toBe(false);
       expect(await response.json()).toEqual({ accountId: "acct_7f3e", scope: "write" });
     }
     const session = await apiSession.use({ headers: new Headers({ "x-acme-session": token }) });
@@ -77,6 +80,8 @@ describe("examples/sessions/api-client", () => {
     vi.setSystemTime(Date.now() + 10 * 60 * 1000);
     const response = await refresh(post("/refresh", { token }));
     expect(response.headers.getSetCookie()).toEqual([]);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("vary")).toBe("x-acme-session");
     const { token: next, expiresAt } = (await response.json()) as {
       token: string;
       expiresAt: number;

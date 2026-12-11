@@ -4,16 +4,19 @@ import { type AppEvent, appSession } from "../../../examples/sessions/custom-dri
 
 type Jar = Map<string, { value: string; options: CookieAttributes }>;
 
-/** A stand-in framework: request cookies plus the ones this response set. */
+/** A stand-in framework: a request sending `cookies`, and the cookies its response sets. */
 function eventFor(cookies: Record<string, string> = {}): AppEvent & { written: Jar } {
   const written: Jar = new Map();
+  const cookie = Object.entries(cookies)
+    .map(([name, value]) => `${name}=${value}`)
+    .join("; ");
   return {
-    request: new Request("https://app.example.com/"),
+    request: new Request("https://app.example.com/", { headers: { cookie } }),
     locals: {},
     written,
+    responseHeaders: new Headers(),
     sent: false,
     cookies: {
-      get: (name) => (written.has(name) ? written.get(name)?.value || undefined : cookies[name]),
       set: (name, value, options) => void written.set(name, { value, options }),
     },
   };

@@ -107,6 +107,7 @@ export async function issueSession<
   try {
     assertSessionWritable(transport, { operation: "update", prefix: driver.prefix });
     transport.write?.(token, { expiresAt: issued.expiresAt });
+    transport.issued?.();
     binding.held.set(token);
   } catch (error_) {
     return reportFailure(error_, { token });

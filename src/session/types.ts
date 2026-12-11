@@ -251,12 +251,22 @@ export interface SessionDefinition<
    */
   use: (event: TEvent) => Promise<SessionManager<T, MaxAge>>;
   /**
-   * Returns the transport's token, unopened: the one the request carries (a handed token, the session header when it is present and differs from
+   * Returns the transport's token, unopened: the one the request carries (the session header when it is present and differs from
    * the cookie, otherwise the cookie) whatever `use()` made of it, or the one `update()` issued on this request. `undefined` when the request
    * carries none, and after `clear()`. A failed read leaves it as sent, so a caller can forward or log it and tell no token from one that could
    * not be checked. The token behind the session's state, `undefined` once a read fails, is the manager's `token`.
    */
   token: (event: TEvent) => string | undefined;
+  /**
+   * Reads a token you hold, from a link, a message body or a queue, and returns its manager. The token goes through the checks and hooks of a request's token,
+   * and the hooks get `options.event` as their `event`. No request field is read and no response is written: `update()` puts the new token on the manager's
+   * `token` alone, `clear()` empties the session, and `rolling` never reissues it. Each call has a state of its own. `undefined` is an empty session.
+   * @throws `ERR_SESSION_KEY_INVALID` if a configured key fails to import.
+   */
+  useToken: (
+    token: string | undefined,
+    options?: { event?: TEvent },
+  ) => Promise<SessionManager<T, MaxAge>>;
   /** Returns a token for `data` with a fresh `jti` and `iat`, and `exp` from `maxAge` (`options.maxAge` overrides it). Reads and writes no request. @throws `ERR_INVALID_OPTION` if `data` is not a plain object or holds `__proto__`, `constructor` or `prototype`. */
   issue: (data?: Partial<SessionData<T>>, options?: SessionIssueOptions) => Promise<string>;
   /**
@@ -268,27 +278,25 @@ export interface SessionDefinition<
   open: (token: string) => Promise<OpenedSessionState<T, MaxAge>>;
 }
 
-interface SessionRequestBase {
-  /** The response being prepared. Without it the session is read-only. Each cookie write is copied to `errHeaders` too: h3 and Nitro send only these for a thrown handler. */
+interface WebSessionEventBase {
+  /**
+   * The response being prepared. Without it a cookie session is read-only, and no response gets the session's `Vary` or `Cache-Control`.
+   * Each cookie write and each of those headers lands in `errHeaders` too: h3 and Nitro send only these for a thrown handler.
+   */
   readonly res?: { readonly headers: Headers; readonly errHeaders?: Headers };
   /** Per-request state shared with the framework. Sessions are stored in its `unjwt` member. Without it, state is keyed on `req`, else on the event. */
   readonly context?: Record<string, unknown>;
 }
 
-/** A request event, by its `Request` or by its `Headers` (a `Request` itself, a WebSocket upgrade request). `req` is read first. */
-export type SessionRequestEvent = SessionRequestBase &
+/**
+ * What the Web session driver accepts: a request event, by its `Request` or by its `Headers` (a `Request` itself, a WebSocket upgrade request).
+ * `req` is read first. Any other shape throws `ERR_SESSION_INVALID`.
+ */
+export type WebSessionEvent = WebSessionEventBase &
   (
     | { readonly req: Request; readonly headers?: Headers }
     | { readonly headers: Headers; readonly req?: Request }
   );
-
-/** A token passed in directly. `update()` issues onto `session.token`, and sending it is the caller's job. */
-export interface SessionHandedToken {
-  token: string | undefined;
-}
-
-/** What the Web session driver accepts: a request event, or a token in hand. Any other shape throws `ERR_SESSION_INVALID`. */
-export type WebSessionEvent = SessionRequestEvent | SessionHandedToken;
 
 type ReadonlyConfigValue<V> = V extends
   | ((...args: never) => unknown)

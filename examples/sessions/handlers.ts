@@ -41,7 +41,7 @@ export async function signOut(req: Request) {
 // #region token-in-hand
 /** A desktop client keeps its token itself and sends it in each message. */
 export async function renew(message: { session: string }) {
-  const session = await appSession.use({ token: message.session });
+  const session = await appSession.useToken(message.session);
   if (!session.id) return { session: null };
   await session.update();
   return { session: session.token ?? null };

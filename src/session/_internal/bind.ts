@@ -1,6 +1,5 @@
 import type { ExpiresIn } from "../../core/types/index.ts";
 import { type CookieAttributes, DEFAULT_SESSION_COOKIE } from "./cookie-attributes.ts";
-import type { SessionDriver } from "./driver.ts";
 import { storedSession } from "./core.ts";
 import {
   assertCookiePrefix,
@@ -8,16 +7,9 @@ import {
   assertSessionName,
   invalidConfigError,
 } from "./contract.ts";
-import type {
-  HeldToken,
-  SessionActions,
-  SessionBinding,
-  SessionCodec,
-  SessionCoreConfig,
-  SessionKeys,
-  SessionStore,
-} from "./types.ts";
+import type { HeldToken, SessionBinding, SessionCoreConfig, SessionStore } from "./types.ts";
 import {
+  type SessionTransport,
   type SessionTransportOptions,
   assertSessionHeader,
   assertSessionTokenSource,
@@ -30,7 +22,10 @@ const kSessionNames: unique symbol = Symbol("unjwt_session_names");
 /** The tokens the transports of one request hold, one per session slot. */
 const kHeldTokens: unique symbol = Symbol("unjwt_session_held_tokens");
 
-/** The members of a session config that {@link assertSessionConfig} checks. */
+/**
+ * The members of a session config that {@link assertSessionConfig} checks.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export interface SessionConfigChecks {
   /** Request header to read the token from: a name, or `true` for `x-<name>-session`. */
   sessionHeader?: boolean | string;
@@ -48,6 +43,7 @@ export interface SessionConfigChecks {
  * @throws `ERR_SESSION_CONFIG_INVALID` if `name` is not a cookie name or ends in a dot and digits, `sessionHeader` is not a header name,
  * a `__Host-` or `__Secure-` cookie's attributes break its prefix rules, or `rolling` has no `maxAge` or is not shorter than it. The message starts with `prefix`.
  * @throws `ERR_INVALID_OPTION` if `rolling` is neither `true` nor a duration.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
  */
 export function assertSessionConfig(
   config: SessionConfigChecks,
@@ -65,6 +61,7 @@ export function assertSessionConfig(
 /**
  * The transport options of a session config: its session header, and its cookie attributes over `defaultCookie` with `chunkMaxLength` set apart.
  * `defaultCookie` is {@link DEFAULT_SESSION_COOKIE} when unset. `cookie: false` is no cookie.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
  */
 export function sessionTransportOptions(
   config: Pick<SessionConfigChecks, "sessionHeader" | "cookie">,
@@ -85,6 +82,7 @@ export function sessionTransportOptions(
  * Claims a session name on one request: one name is one cookie, so the first family to claim a name on a request keeps it.
  * `state` is `driver.state(event)`. The same family may claim a name again on the same request.
  * @throws `ERR_SESSION_CONFIG_INVALID` if another family already claimed `name` on this request. The message starts with `prefix`.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
  */
 export function claimSessionName(
   state: Record<string, unknown>,
@@ -107,32 +105,35 @@ export function claimSessionName(
 /** Registers the session's name on the request and resolves its token transport. The config is checked when the session is defined. */
 export function bindSession<TEvent, Config extends SessionCoreConfig>(
   event: TEvent,
-  options: {
-    config: Config;
-    name: string;
-    driver: SessionDriver<TEvent>;
-    codec: SessionCodec<Config>;
-    keys: SessionKeys;
-    actions: SessionActions<TEvent, Config>;
-  },
+  options: SessionBindOptions<TEvent, Config>,
 ): SessionBinding<TEvent, Config> {
-  const { config, name, driver, codec, keys, actions } = options;
+  const { config, name, driver, codec } = options;
   const record = driver.state(event);
   claimSessionName(record, { name, family: codec.family, prefix: driver.prefix });
-  const slot = `${codec.family}:${name}`;
-  return {
-    event,
-    config,
+
+  const transport = resolveSessionTransport(
     driver,
-    codec,
-    keys,
-    actions,
-    name,
-    args: { event },
-    store: recordSlotStore(record, slot),
-    held: heldTokenSlot(record, slot),
-    transport: resolveSessionTransport(driver, event, sessionTransportOptions(config, { name })),
+    event,
+    sessionTransportOptions(config, { name }),
+  );
+
+  return sessionBinding(record, { ...options, args: { event }, transport });
+}
+
+/** Binds a token in hand: a state of its own, no request field read, and `event` passed to the hooks alone. */
+export function bindToken<TEvent, Config extends SessionCoreConfig>(
+  token: string | undefined,
+  options: SessionBindOptions<TEvent, Config> & { event?: TEvent },
+): SessionBinding<TEvent, Config> {
+  const { event, ...bindOptions } = options;
+  const transport: SessionTransport = {
+    source: "token",
+    read: () => token,
+    readonly: false,
+    writable: () => true,
   };
+
+  return sessionBinding(Object.create(null), { ...bindOptions, args: { event }, transport });
 }
 
 /** The token behind the session's current state: `undefined` after a failed read or `clear()`. Before any read, the one its transport reads. */
@@ -155,6 +156,12 @@ export function transportToken<TEvent, Config extends SessionCoreConfig>(
   return held ? held.token : transport.read();
 }
 
+/** What binds a session, besides the event or token it is bound to. */
+type SessionBindOptions<TEvent, Config extends SessionCoreConfig> = Pick<
+  SessionBinding<TEvent, Config>,
+  "config" | "name" | "driver" | "codec" | "keys" | "actions"
+>;
+
 /** Session store over a per-request record, one slot per session. */
 export function recordSlotStore(record: Record<string, unknown>, slot: string): SessionStore {
   return {
@@ -173,5 +180,20 @@ function heldTokenSlot(record: Record<string, unknown>, slot: string): HeldToken
     set: (token) => {
       held.set(slot, token);
     },
+  };
+}
+
+/** A binding over `record`, its store and held token in the session's slot. */
+function sessionBinding<TEvent, Config extends SessionCoreConfig>(
+  record: Record<string, unknown>,
+  options: SessionBindOptions<TEvent, Config> &
+    Pick<SessionBinding<TEvent, Config>, "args" | "transport">,
+): SessionBinding<TEvent, Config> {
+  const slot = `${options.codec.family}:${options.name}`;
+
+  return {
+    ...options,
+    store: recordSlotStore(record, slot),
+    held: heldTokenSlot(record, slot),
   };
 }

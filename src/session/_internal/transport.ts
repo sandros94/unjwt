@@ -8,11 +8,19 @@ import {
   writeChunked,
 } from "./chunked-cookie.ts";
 import type { CookieAttributes } from "./cookie-attributes.ts";
-import type { CookieJar, SessionDriver } from "./driver.ts";
+import { parseCookie } from "./cookie.ts";
+import type { SessionDriver } from "./driver.ts";
+import { restrictResponse, varyResponse } from "./cache-headers.ts";
 import type { SessionSource } from "../types.ts";
 import { invalidConfigError, isToken, readOnlyEventError } from "./contract.ts";
 
-/** The token sources of one session, and the attributes its cookie is written with. */
+/** The cookies of one request, in a slot of its state record: those it sent, and those its response set, `""` once deleted. */
+const kRequestCookies: unique symbol = Symbol("unjwt_session_cookies");
+
+/**
+ * The token sources of one session, and the attributes its cookie is written with.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export interface SessionTransportOptions {
   /** Session name: the cookie name, and the base of the default session header. */
   name: string;
@@ -22,11 +30,14 @@ export interface SessionTransportOptions {
   cookie: false | { attrs: CookieAttributes; chunkMaxLength?: number };
 }
 
-/** How one session reads its token from the request and writes it to the response. */
+/**
+ * How one session reads its token from the request and writes it to the response.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export interface SessionTransport {
-  /** Where the token is read from: the driver's token in hand, the session header, or the cookie. Only a cookie is written back. */
+  /** Where the token is read from: a token in hand, the session header, or the cookie. Only a cookie is written back. */
   source: SessionSource;
-  /** The token in hand, else the session header's, else the cookie this response wrote, else the request's. Absent without a token source. */
+  /** The session header's token, else the cookie this response set, else the request's. Absent without a token source. */
   read?: () => string | undefined;
   /** The session header the request sent, by its lowercase name, when it holds neither a bare token nor `Bearer <token>`. The session decides how to report it. */
   malformed?: { header: string };
@@ -47,6 +58,11 @@ export interface SessionTransport {
    * Present when the session reads its token from a cookie the event can write.
    */
   drop?: () => boolean;
+  /**
+   * Marks the response as carrying a token issued on this request that the caller sends itself: `Cache-Control: no-store` (RFC 6749 §5.1).
+   * Present on a header transport. A cookie transport marks the responses `write` and `drop` change.
+   */
+  issued?: () => void;
   /** The session reads its token from a cookie, but the event cannot write one (a request without a response). */
   readonly: boolean;
   /** Whether the response can still change. `false` once it was sent. */
@@ -54,36 +70,51 @@ export interface SessionTransport {
 }
 
 /**
- * Resolves the transport of one request, before any token is opened: a token the driver hands in, else the session header the request sends, else the cookie.
+ * Resolves the transport of one request, before any token is opened: the session header the request sends, else the cookie.
  * A header that holds the very token of the request's cookie is the cookie. Any other header is read alone, the cookie left as it is.
- * A token in hand or a header token is reissued onto the session only. Only a cookie session writes back.
+ * A header token is reissued onto the session only. Only a cookie session writes back. Cookies are read from the request's `cookie` header,
+ * and those the response already set win, so every session on the request reads the same cookie.
+ * The response gets `Vary` with the fields the session reads, `cookie` and the session header, whether the request sends them or not.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
  */
 export function resolveSessionTransport<TEvent>(
   driver: SessionDriver<TEvent>,
   event: TEvent,
   options: SessionTransportOptions,
 ): SessionTransport {
-  const handed = driver.handed?.(event);
-  if (handed) {
-    return { source: "token", read: () => handed.token, readonly: false, writable: () => true };
-  }
+  varyResponse(driver, event, requestFields(options));
+  const issued = () => restrictResponse(driver, event, "no-store");
 
   const { name, cookie } = options;
   const header = presentedHeader(driver, event, options);
-  if (cookie === false) return headerTransport(options, header);
-  const jar = driver.cookies(event);
-  if (header && (header.token === undefined || header.token !== readChunked(jar, name))) {
-    return headerTransport(options, header);
+  if (cookie === false) return headerTransport(options, { header, issued });
+  const cookies = requestCookies(driver, event);
+  const sent = (key: string) => cookies.sent[key];
+  if (
+    header &&
+    (header.token === undefined || header.token !== readChunked({ read: sent }, name))
+  ) {
+    return headerTransport(options, { header, issued });
   }
 
-  const store = responseStore(jar);
+  const read = (key: string) => (cookies.set.has(key) ? cookies.set.get(key) : sent(key));
+  const jar = driver.cookies(event);
+  const write = jar.write?.bind(jar);
   const transport: SessionTransport = {
     source: "cookie",
-    read: () => cookieToken(jar, name),
-    readonly: !store,
+    read: () => readChunked({ read }, name) || undefined,
+    readonly: !write,
     writable: () => driver.writable?.(event) ?? true,
   };
-  if (!store) return transport;
+  if (!write) return transport;
+
+  const store: ChunkedCookieStore<ExpirableCookieAttributes> = {
+    read,
+    write: (key, value, attrs) => {
+      write(key, value, attrs);
+      cookies.set.set(key, value);
+    },
+  };
 
   const { attrs, chunkMaxLength } = cookie;
   transport.write = (token, { expiresAt } = {}) => {
@@ -92,6 +123,7 @@ export function resolveSessionTransport<TEvent>(
       expiresAt === undefined
         ? { ...attrs }
         : { ...attrs, expires: new Date(expiresAt), maxAge: undefined };
+    restrictResponse(driver, event, "private");
     writeChunked(store, name, token, { attrs: written, chunkMaxLength, prefix: driver.prefix });
     return true;
   };
@@ -100,13 +132,17 @@ export function resolveSessionTransport<TEvent>(
   };
   transport.drop = () => {
     if (!transport.writable()) return false;
+    restrictResponse(driver, event, "private");
     removeChunked(store, name, { attrs });
     return true;
   };
   return transport;
 }
 
-/** Throws `ERR_SESSION_CONFIG_INVALID` for a transport without a reader: the session has no token source to read or clear. */
+/**
+ * Throws `ERR_SESSION_CONFIG_INVALID` for a transport without a reader: the session has no token source to read or clear.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export function assertSessionTokenSource(
   transport: SessionTransport,
   options: { prefix: string },
@@ -118,7 +154,10 @@ export function assertSessionTokenSource(
   }
 }
 
-/** Throws `ERR_SESSION_READONLY_EVENT` on an update when a cookie session cannot write its cookie, and on an update or clear once the response was sent. */
+/**
+ * Throws `ERR_SESSION_READONLY_EVENT` on an update when a cookie session cannot write its cookie, and on an update or clear once the response was sent.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export function assertSessionWritable(
   transport: SessionTransport,
   options: { operation: "update" | "clear"; prefix: string },
@@ -134,7 +173,10 @@ export function assertSessionWritable(
   }
 }
 
-/** Refuses a `sessionHeader` that is neither a boolean nor a header name (RFC 7230 §3.2). */
+/**
+ * Refuses a `sessionHeader` that is neither a boolean nor a header name (RFC 7230 §3.2).
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export function assertSessionHeader(header: unknown, options: { prefix: string }): void {
   if (header === undefined || typeof header === "boolean") return;
   if (isToken(header)) return;
@@ -182,15 +224,24 @@ function presentedHeader<TEvent>(
 /** Reads the session header when `sessionHeader` enables it, and writes nothing back. */
 function headerTransport(
   options: SessionTransportOptions,
-  header: ReturnType<typeof presentedHeader>,
+  presented: { header: ReturnType<typeof presentedHeader>; issued: () => void },
 ): SessionTransport {
+  const { header, issued } = presented;
   return {
     source: "header",
     read: readsHeader(options) ? () => header?.token : undefined,
     malformed: header?.malformed,
+    issued,
     readonly: false,
     writable: () => true,
   };
+}
+
+/** The request fields the session reads: `cookie` unless `cookie` is `false`, and the session header when `sessionHeader` enables it. */
+function requestFields(options: SessionTransportOptions): string[] {
+  const fields = options.cookie === false ? [] : ["cookie"];
+  if (readsHeader(options)) fields.push(sessionHeaderName(options.name, options.sessionHeader));
+  return fields;
 }
 
 /** `sessionHeader: true` or a name enables the header, read before the cookie. Unset or `false`, no header is read. */
@@ -198,18 +249,16 @@ function readsHeader(options: SessionTransportOptions): boolean {
   return options.sessionHeader !== undefined && options.sessionHeader !== false;
 }
 
-/** The cookie this response wrote (none once deleted), else the request's, chunks joined. */
-function cookieToken(jar: CookieJar, name: string): string | undefined {
-  const written = jar.written
-    ? readChunked({ read: (key) => jar.written?.(key) }, name)
-    : undefined;
-  if (written === "") return undefined;
-  return (written ?? readChunked(jar, name)) || undefined;
-}
-
-/** The jar as the chunked layer uses it, this response's value read first. Absent when the jar cannot write. */
-function responseStore(jar: CookieJar): ChunkedCookieStore<ExpirableCookieAttributes> | undefined {
-  const write = jar.write?.bind(jar);
-  if (!write) return undefined;
-  return { read: (name) => jar.written?.(name) ?? jar.read(name), write };
+/** The cookies of the request, parsed from its `cookie` header on first use, and those its response set. Shared by every session on the request. */
+function requestCookies<TEvent>(
+  driver: SessionDriver<TEvent>,
+  event: TEvent,
+): { sent: Record<string, string | undefined>; set: Map<string, string> } {
+  const holder: {
+    [kRequestCookies]?: { sent: Record<string, string | undefined>; set: Map<string, string> };
+  } = driver.state(event);
+  return (holder[kRequestCookies] ||= {
+    sent: parseCookie(driver.header(event, "cookie") ?? ""),
+    set: new Map(),
+  });
 }

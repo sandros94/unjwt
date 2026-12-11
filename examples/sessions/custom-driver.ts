@@ -13,11 +13,12 @@ export interface AppEvent {
   request: Request;
   /** Created for this request alone. */
   locals: { sessions?: Record<string, unknown> };
-  /** `get` already sees what `set` wrote earlier in the same request. */
+  /** `set` replaces a cookie this response already set. */
   cookies: {
-    get(name: string): string | undefined;
     set(name: string, value: string, options: CookieAttributes): void;
   };
+  /** The headers of the response being prepared. */
+  responseHeaders: Headers;
   /** `true` once the response has gone out. */
   sent: boolean;
 }
@@ -27,9 +28,12 @@ const appDriver = defineSessionDriver<AppEvent>({
   state: (event) => (event.locals.sessions ??= {}),
   header: (event, name) => event.request.headers.get(name),
   cookies: (event): CookieJar<CookieAttributes> => ({
-    read: (name) => event.cookies.get(name),
     write: (name, value, attrs) => event.cookies.set(name, value, attrs),
   }),
+  rewriteHeader: (event, name, rewrite) => {
+    const value = rewrite(event.responseHeaders.get(name) ?? undefined);
+    if (value !== undefined) event.responseHeaders.set(name, value);
+  },
   writable: (event) => !event.sent,
 });
 

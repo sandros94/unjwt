@@ -5,10 +5,8 @@ export type {
   SessionData,
   SessionDefinition,
   SessionErrorTrigger,
-  SessionHandedToken,
   SessionIssueOptions,
   SessionManager,
-  SessionRequestEvent,
   SessionRoll,
   SessionSource,
   SessionUpdate,
@@ -38,7 +36,12 @@ export {
 } from "./jwe.ts";
 export { defineSessionDriver } from "./_internal/define-driver.ts";
 export { webSessionDriver } from "./_internal/web-driver.ts";
-export { parseCookie, serializeCookie, webCookieJar } from "./_internal/cookie.ts";
+export {
+  parseCookie,
+  replaceSetCookie,
+  serializeCookie,
+  webCookieJar,
+} from "./_internal/cookie.ts";
 export {
   type SessionTransport,
   type SessionTransportOptions,

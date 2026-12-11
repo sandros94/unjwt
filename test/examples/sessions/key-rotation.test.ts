@@ -86,7 +86,7 @@ describe("examples/sessions/key-rotation", async () => {
     const old = await defineJWSSession({ key: signOld, maxAge: "1h" }).issue({ userId: "u1" });
     const gone = await defineJWSSession({ key: signGone, maxAge: "1h" }).issue({ userId: "u2" });
 
-    const read = await signedSession.use({ token: old });
+    const read = await signedSession.useToken(old);
     expect(read.data).toEqual({ userId: "u1" });
     expect(headerOf(await signedSession.issue({ userId: "u3" }))).toMatchObject({
       alg: "HS512",

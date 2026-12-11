@@ -20,7 +20,10 @@ export interface CookieAttributes {
   partitioned?: boolean;
 }
 
-/** The attributes a session cookie gets unless its config sets them: `path` `"/"`, `secure`, `httpOnly` and `sameSite` `"lax"`. */
+/**
+ * The attributes a session cookie gets unless its config sets them: `path` `"/"`, `secure`, `httpOnly` and `sameSite` `"lax"`.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export const DEFAULT_SESSION_COOKIE: Readonly<CookieAttributes> = /* @__PURE__ */ Object.freeze({
   path: "/",
   secure: true,

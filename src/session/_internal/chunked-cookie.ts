@@ -97,18 +97,12 @@ export function removeChunked<A extends ExpirableCookieAttributes>(
   }
 }
 
-/** The value each cookie is assigned by a list of `Set-Cookie` headers, the last write winning. */
-export function setCookieValues(setCookies: readonly string[]): Record<string, string> {
-  const cookies: Record<string, string> = Object.create(null);
-  for (const setCookie of setCookies) {
-    const pair = setCookiePair(setCookie);
-    if (pair) cookies[pair.name] = decodeValue(pair.value);
-  }
-  return cookies;
-}
-
+/** The cookie name a `Set-Cookie` line sets, `undefined` for a line without `=`. */
 export function setCookieName(setCookie: string): string | undefined {
-  return setCookiePair(setCookie)?.name;
+  const [pair = ""] = setCookie.split(";", 1);
+  const separator = pair.indexOf("=");
+  if (separator === -1) return undefined;
+  return pair.slice(0, separator).trim();
 }
 
 /** Replaces the `Set-Cookie` lines of `name` in `to` with those `from` holds. Every other line of `to` stays. */
@@ -148,20 +142,4 @@ function expire<A extends ExpirableCookieAttributes>(
   attrs: A,
 ): void {
   store.write(name, "", { ...attrs, maxAge: 0, expires: new Date(0) });
-}
-
-function setCookiePair(setCookie: string): { name: string; value: string } | undefined {
-  const [pair = ""] = setCookie.split(";", 1);
-  const separator = pair.indexOf("=");
-  if (separator === -1) return undefined;
-  return { name: pair.slice(0, separator).trim(), value: pair.slice(separator + 1).trim() };
-}
-
-function decodeValue(value: string): string {
-  if (!value.includes("%")) return value;
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
 }

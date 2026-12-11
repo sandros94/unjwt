@@ -36,7 +36,10 @@ export interface SessionHooksJWE<
 > extends SessionHooks<
   SessionJWE<T, MaxAge>,
   SessionManager<T, MaxAge>,
-  { event: TEvent },
+  {
+    /** The request, or the `event` passed to `useToken()`: `undefined` when it got none. */
+    event?: TEvent;
+  },
   ReadonlyConfig<SessionConfigJWE<T, MaxAge, TEvent>>
 > {
   /** Returns the key that decrypts an incoming token. See {@link JWESessionKeyLookup}. */
@@ -82,7 +85,7 @@ export interface SessionConfigJWE<
 }
 
 /**
- * Defines a JWE session once: encrypted, so clients cannot read its data. `use`, `token`, `issue` and `open` serve every request. It keeps a frozen copy of `config`, so later changes to the object passed have no effect.
+ * Defines a JWE session once: encrypted, so clients cannot read its data. `use`, `token`, `useToken`, `issue` and `open` serve every request. It keeps a frozen copy of `config`, so later changes to the object passed have no effect.
  * @throws `ERR_SESSION_CONFIG_INVALID` if `name`, `sessionHeader`, a `__Host-` or `__Secure-` cookie's attributes or `rolling` is invalid, or a key that names no algorithm (a `CryptoKey`, an `oct` JWK without `alg`) lacks a pinned `jwe.encryptOptions.alg` and `enc`, or `jwe.decryptOptions.algorithms` is empty or lists one no key serves without `onKeyLookup`, or a token of a JWK Set `key` entry without `kid` meets more than `jwe.decryptOptions.limits.keyCandidates` entries.
  * @throws `ERR_SESSION_KEY_INVALID` if `key` is missing, a string, asymmetric, not an `oct` JWK, a JWK Set of them or a secret `CryptoKey`, an empty JWK Set or one holding a key that is not an `oct` JWK, serves no JWE algorithm, or cannot serve the pinned `alg` or `enc`.
  * @throws `ERR_INVALID_OPTION` if `rolling` is neither `true` nor a duration.

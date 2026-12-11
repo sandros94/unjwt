@@ -41,7 +41,7 @@ describe("examples/sessions/revocation", () => {
       userId: "user_3c4d",
       signedInAt: Date.now() - 31 * 24 * 60 * 60 * 1000,
     });
-    const session = await appSession.use({ token });
+    const session = await appSession.useToken(token);
     expect(session.id).toBeUndefined();
   });
 
@@ -59,7 +59,7 @@ describe("examples/sessions/revocation", () => {
     expect(fromHeader.id).toBeUndefined();
     expect(headers.getSetCookie()).toEqual([]);
 
-    expect((await appSession.use({ token: issued })).id).toBeUndefined();
+    expect((await appSession.useToken(issued)).id).toBeUndefined();
     expect(revokedTokenReports).toEqual([
       { userId: "user_5e6f", source: "header" },
       { userId: "user_5e6f", source: "token" },

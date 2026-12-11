@@ -146,7 +146,7 @@ describe("Configure a session: inline settings", async () => {
       maxAge: "1D",
       hooks: { onExpire: ({ error }) => void expired.push(isJWTError(error) ? error.code : "") },
     });
-    const session = await reader.use({ token });
+    const session = await reader.useToken(token);
     expect(session.id).toBeUndefined();
     expect(expired).toEqual(["ERR_JWT_EXPIRED"]);
     expect(await codeOf(short.open(token))).toBe("ERR_JWT_EXPIRED");

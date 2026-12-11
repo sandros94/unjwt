@@ -84,7 +84,10 @@ export function snapshotSession<S extends { data: Record<string, unknown> }>(ses
   return { ...session, data: safeJsonParse(JSON.stringify(session.data)) };
 }
 
-/** A copy of `value` whose plain objects and arrays are copied and frozen at every level. Functions and other objects stay as they are. */
+/**
+ * A copy of `value` whose plain objects and arrays are copied and frozen at every level. Functions and other objects stay as they are.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
+ */
 export function frozenCopy<T>(value: T): T {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the copy holds the same members as `value`
   return frozenValue(value, new Map()) as T;

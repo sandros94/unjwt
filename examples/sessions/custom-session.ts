@@ -76,6 +76,7 @@ export function defineStoredSession<T extends Record<string, unknown>>(
           session.data = { ...session.data, ...data };
           await store.set(freshId, { data: session.data, expiresAt });
           transport.write?.(fresh, { expiresAt });
+          transport.issued?.();
           session.id = freshId;
           session.token = fresh;
         },

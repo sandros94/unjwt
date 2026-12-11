@@ -65,7 +65,7 @@ describe("examples/recipes/custom-driver", () => {
 
     const signOut = exchange({ cookie });
     await logout(signOut.event);
-    expect(signOut.setCookie()[0]).toMatch(/^__Host-unjwt-jws=; Path=\/; Max-Age=0; Expires=/);
+    expect(signOut.setCookie()[0]).toMatch(/^__Host-unjwt-jws=; Max-Age=0; Path=\/; Expires=/);
     const after = cookieFrom(signOut.setCookie());
     expect(after).toBe("");
 

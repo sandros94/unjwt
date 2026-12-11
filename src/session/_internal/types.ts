@@ -80,9 +80,8 @@ export interface SessionActions<TEvent, Config extends SessionCoreConfig> {
   roll: (binding: SessionBinding<TEvent, Config>) => Promise<void>;
 }
 
-/** One session of one request: its config, driver, codec, write side and token transport. */
+/** One session of one request or one token in hand: its config, driver, codec, write side and token transport. */
 export interface SessionBinding<TEvent, Config extends SessionCoreConfig> {
-  event: TEvent;
   config: Config;
   driver: SessionDriver<TEvent>;
   codec: SessionCodec<Config>;
@@ -90,8 +89,8 @@ export interface SessionBinding<TEvent, Config extends SessionCoreConfig> {
   actions: SessionActions<TEvent, Config>;
   /** Session name, used as the cookie name and the base of the default session header. */
   name: string;
-  /** The request as every hook receives it. */
-  args: { event: TEvent };
+  /** The request as every hook receives it, `undefined` for a token in hand given none. */
+  args: { event?: TEvent };
   store: SessionStore;
   /** The token the transport read, then the one `update()` issued or none after `clear()`. A failed read leaves it as read. */
   held: HeldToken;

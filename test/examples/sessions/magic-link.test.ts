@@ -51,7 +51,7 @@ describe("examples/sessions/magic-link", () => {
 
   it("a link token never opens as the app session", async () => {
     const token = String((await app.magicLinkFor("ada@example.com")).searchParams.get("token"));
-    const session = await app.appSession.use({ token });
+    const session = await app.appSession.useToken(token);
     expect(session.id).toBeUndefined();
   });
 });

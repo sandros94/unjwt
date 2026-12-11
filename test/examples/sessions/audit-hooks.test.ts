@@ -92,7 +92,7 @@ describe("Hooks: what a throw does", async () => {
   it("onRead: use() rejects with the error", async () => {
     const session = defineJWSSession({ key, hooks: { onRead: fail } });
     const token = await session.issue({ userId: "user_1a2b" });
-    expect(await errorOf(session.use({ token }))).toBe(boom);
+    expect(await errorOf(session.useToken(token))).toBe(boom);
   });
 
   it("onUpdate: update() rejects, the session stays as it was and no cookie is written", async () => {
@@ -125,8 +125,8 @@ describe("Hooks: what a throw does", async () => {
     });
     const onExpire = defineJWSSession({ key, maxAge: "1h", hooks: { onExpire: fail } });
     const onError = defineJWSSession({ key, hooks: { onError: fail } });
-    expect(await errorOf(onExpire.use({ token: expired }))).toBe(boom);
-    expect(await errorOf(onError.use({ token: "not-a-token" }))).toBe(boom);
+    expect(await errorOf(onExpire.useToken(expired))).toBe(boom);
+    expect(await errorOf(onError.useToken("not-a-token"))).toBe(boom);
   });
 
   it("onError on the write path: update() rethrows after the hook, data rolled back", async () => {

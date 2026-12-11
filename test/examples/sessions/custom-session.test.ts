@@ -93,8 +93,9 @@ describe("examples/sessions/custom-session", () => {
     await session.update({ userId: "user_3c4d" });
     expect(session.token).not.toBe(token);
     expect(headers.getSetCookie()).toEqual([]);
-    expect((await appSession.use({ token: session.token })).data).toEqual({ userId: "user_3c4d" });
-    expect((await appSession.use({ token })).id).toBeUndefined();
+    const renewed = request({ [HEADER]: `Bearer ${session.token}` });
+    expect((await appSession.use({ req: renewed })).data).toEqual({ userId: "user_3c4d" });
+    expect((await appSession.use({ req: request({ [HEADER]: token }) })).id).toBeUndefined();
   });
 
   it("clear() expires the cookie and forgets the session", async () => {

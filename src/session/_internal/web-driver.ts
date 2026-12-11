@@ -1,38 +1,41 @@
 import type { SessionDriver } from "./driver.ts";
 import { invalidSessionError } from "./contract.ts";
 import { webCookieJar } from "./cookie.ts";
-import type { SessionHandedToken, SessionRequestEvent, WebSessionEvent } from "../types.ts";
+import type { WebSessionEvent } from "../types.ts";
 
 /** The state of each request without a `context`, keyed by its `Request` or by the object passed in. */
 const requestStates = /* @__PURE__ */ new WeakMap<object, Record<string, unknown>>();
 
 /**
- * The Web session driver: a request event by its `Request` or its `Headers`, or a token in hand.
+ * The Web session driver: a request event by its `Request` or its `Headers`.
  * `prefix` (default `"[unjwt/session]"`) starts the message of every error a session over it throws, the driver's own included.
  * Every driver it returns shares the state of a request with the others.
+ * @experimental Part of the driver and custom-session API, which may change in any release without a deprecation.
  */
 export function webSessionDriver(options?: { prefix?: string }): SessionDriver<WebSessionEvent> {
   const prefix = options?.prefix ?? "[unjwt/session]";
   return {
     prefix,
 
-    /** `event.context.unjwt` when the event has a `context`, so middleware and handler share one state. */
+    /** `event.context.unjwt` when the event has a `context`, so middleware and handler share one state. Refuses an event that is not a request. */
     state: (event) => {
-      if (isHanded(event, prefix)) return sessionsOf(event);
+      requestHeaders(event, prefix);
       if (event.context) return contextState(event.context);
-      return sessionsOf(event.req ? webRequest(event.req, prefix) : event);
+      return sessionsOf(event.req ?? event);
     },
 
-    header: (event, name) =>
-      isHanded(event, prefix) ? undefined : requestHeaders(event, prefix).get(name),
+    header: (event, name) => requestHeaders(event, prefix).get(name),
 
     /** A Web response has no sent signal: the jar writes whenever there is a `res`. */
-    cookies: (event) =>
-      isHanded(event, prefix)
-        ? { read: () => undefined }
-        : webCookieJar(requestHeaders(event, prefix), event.res),
+    cookies: (event) => webCookieJar(event.res),
 
-    handed: (event) => (isHanded(event, prefix) ? { token: event.token } : undefined),
+    /** Rewrites `headers` and `errHeaders` each from its own value. */
+    rewriteHeader: (event, name, rewrite) => {
+      if (!event.res) return;
+      const { headers, errHeaders } = event.res;
+      rewriteValue(headers, name, rewrite);
+      if (errHeaders) rewriteValue(errHeaders, name, rewrite);
+    },
   };
 }
 
@@ -40,15 +43,8 @@ export function webSessionDriver(options?: { prefix?: string }): SessionDriver<W
 export const defaultWebSessionDriver: SessionDriver<WebSessionEvent> =
   /* @__PURE__ */ webSessionDriver();
 
-/** A token in hand is the shape with neither `req` nor `headers`, so a request event is never mistaken for one. Anything else is refused. */
-function isHanded(event: WebSessionEvent, prefix: string): event is SessionHandedToken {
-  if ("req" in event || "headers" in event) return false;
-  if ("token" in event) return true;
-  throw invalidSessionError(`${prefix} use() got neither a request event nor a token.`);
-}
-
 /** `req` first, so an event's own `Request` keys the state. An event with `headers` alone is a request by its headers. */
-function requestHeaders(event: SessionRequestEvent, prefix: string): Headers {
+function requestHeaders(event: WebSessionEvent, prefix: string): Headers {
   if (event.req) return webRequest(event.req, prefix).headers;
   if (event.headers) return event.headers;
   throw invalidSessionError(
@@ -82,4 +78,14 @@ function sessionsOf(request: object): Record<string, unknown> {
   const created: Record<string, unknown> = Object.create(null);
   requestStates.set(request, created);
   return created;
+}
+
+/** Sets `name` to what `rewrite` makes of its current value, unless it returns `undefined`. */
+function rewriteValue(
+  headers: Headers,
+  name: string,
+  rewrite: (current: string | undefined) => string | undefined,
+): void {
+  const value = rewrite(headers.get(name) ?? undefined);
+  if (value !== undefined) headers.set(name, value);
 }
